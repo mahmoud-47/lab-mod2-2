@@ -1,0 +1,525 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Secure Multi-AZ VPC Deployment - CloudFormation Lab
+  Architecture: Custom VPC | 2 AZs | Public Web Tier (Apache) | Private App Tier
+  Access: AWS Systems Manager Session Manager only (no SSH)
+  Author: Mohamed Gaye
+
+# ==============================================================
+# PARAMETERS
+# ==============================================================
+Parameters:
+  StudentName:
+    Type: String
+    Default: "Mohamed Gaye"
+    Description: "full name rendered on the Apache web page"
+    MinLength: 2
+    MaxLength: 100
+
+  EnvironmentName:
+    Type: String
+    Default: "SecureVPCLab"
+    Description: "Prefix applied to every resource Name tag"
+    AllowedPattern: "[A-Za-z0-9-]+"
+    ConstraintDescription: "Alphanumeric characters and hyphens only"
+
+  LatestAL2AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+    Description: >
+      Latest Amazon Linux 2 AMI - automatically resolved from SSM Parameter Store
+      at deploy time, so you never need to hard-code an AMI ID.
+
+# ==============================================================
+# RESOURCES
+# ==============================================================
+Resources:
+  # ------------------------------------------------------------
+  # VPC
+  # A /16 gives us 65,536 IPs to carve into four /24 subnets.
+  # EnableDnsHostnames is required for SSM Session Manager.
+  # ------------------------------------------------------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true # Required for SSM Session Manager
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-VPC"
+        - Key: Project
+          Value: !Ref EnvironmentName
+
+  # ------------------------------------------------------------
+  # INTERNET GATEWAY
+  # Attached to the VPC; referenced by the public route table.
+  # ------------------------------------------------------------
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-IGW"
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ------------------------------------------------------------
+  # SUBNETS
+  # Two public (/24 each) + two private (/24 each), one per AZ.
+  # !Select [0/1, !GetAZs ''] resolves the first/second AZ in
+  # the target region at deploy time - no hard-coded AZ names.
+  # ------------------------------------------------------------
+  PublicSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true # Instances get a public IP automatically
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PublicSubnet-AZ1"
+        - Key: Type
+          Value: Public
+
+  PublicSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PublicSubnet-AZ2"
+        - Key: Type
+          Value: Public
+
+  PrivateSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false # Private - no public IPs
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PrivateSubnet-AZ1"
+        - Key: Type
+          Value: Private
+
+  PrivateSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.4.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PrivateSubnet-AZ2"
+        - Key: Type
+          Value: Private
+
+  # ------------------------------------------------------------
+  # ELASTIC IPs FOR NAT GATEWAYS
+  # One static public IP per AZ - required by NAT Gateway.
+  # DependsOn IGWAttachment ensures the IGW is attached first.
+  # ------------------------------------------------------------
+  EIPAZ1:
+    Type: AWS::EC2::EIP
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-EIP-NATGW-AZ1"
+
+  EIPAZ2:
+    Type: AWS::EC2::EIP
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-EIP-NATGW-AZ2"
+
+  # ------------------------------------------------------------
+  # NAT GATEWAYS - ONE PER AZ  (High-Availability Design)
+  #
+  # Key design decision: deploying a NAT Gateway in EACH AZ means
+  # private instances always egress through a gateway in their own
+  # AZ. This eliminates:
+  #   1. A cross-AZ single point of failure
+  #   2. Inter-AZ data transfer charges on outbound traffic
+  #
+  # Each NAT Gateway lives in the public subnet of its AZ so it
+  # has a path to the Internet Gateway.
+  # ------------------------------------------------------------
+  NATGatewayAZ1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt EIPAZ1.AllocationId
+      SubnetId: !Ref PublicSubnetAZ1 # Must be a PUBLIC subnet
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-NATGateway-AZ1"
+
+  NATGatewayAZ2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt EIPAZ2.AllocationId
+      SubnetId: !Ref PublicSubnetAZ2
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-NATGateway-AZ2"
+
+  # ------------------------------------------------------------
+  # ROUTE TABLES
+  #
+  # Public Route Table (shared by both public subnets):
+  #   0.0.0.0/0  →  Internet Gateway
+  #   10.0.0.0/16 → local (implicit)
+  #
+  # Private Route Table AZ1 (used only by PrivateSubnetAZ1):
+  #   0.0.0.0/0  →  NATGatewayAZ1  ← same AZ, no cross-AZ hop
+  #
+  # Private Route Table AZ2 (used only by PrivateSubnetAZ2):
+  #   0.0.0.0/0  →  NATGatewayAZ2  ← same AZ, no cross-AZ hop
+  # ------------------------------------------------------------
+
+  # --- Public Route Table ---
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PublicRT"
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetAZ1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetAZ1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetAZ2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetAZ2
+      RouteTableId: !Ref PublicRouteTable
+
+  # --- Private Route Table - AZ1 ---
+  PrivateRouteTableAZ1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PrivateRT-AZ1"
+
+  PrivateDefaultRouteAZ1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableAZ1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NATGatewayAZ1 # AZ-local NAT - no cross-AZ traffic
+
+  PrivateSubnetAZ1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetAZ1
+      RouteTableId: !Ref PrivateRouteTableAZ1
+
+  # --- Private Route Table - AZ2 ---
+  PrivateRouteTableAZ2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PrivateRT-AZ2"
+
+  PrivateDefaultRouteAZ2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableAZ2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NATGatewayAZ2
+
+  PrivateSubnetAZ2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetAZ2
+      RouteTableId: !Ref PrivateRouteTableAZ2
+
+  # ------------------------------------------------------------
+  # IAM ROLE & INSTANCE PROFILE - SSM SESSION MANAGER
+  #
+  # AmazonSSMManagedInstanceCore grants the SSM agent on each
+  # instance permission to register with the SSM service and
+  # accept Session Manager connections. This replaces SSH keys
+  # entirely - no port 22, no key pairs needed.
+  # ------------------------------------------------------------
+  SSMInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentName}-SSMInstanceRole"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-SSMInstanceRole"
+
+  SSMInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${EnvironmentName}-SSMInstanceProfile"
+      Roles:
+        - !Ref SSMInstanceRole
+
+  # ------------------------------------------------------------
+  # SECURITY GROUPS - Least-Privilege
+  #
+  # Public Web SG:
+  #   INBOUND  TCP 80  - HTTP from anywhere (web traffic)
+  #   INBOUND  ICMP    - ping from anywhere (validation)
+  #   No port 22 - SSH intentionally absent
+  #   OUTBOUND all    - default (allows SSM, yum, etc.)
+  #
+  # Private App SG:
+  #   INBOUND  ICMP from 10.0.0.0/16 - ping from within VPC only
+  #   No inbound HTTP, no port 22
+  #   OUTBOUND all - default (allows SSM via NAT, yum updates)
+  # ------------------------------------------------------------
+  PublicWebSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${EnvironmentName} Public Web Tier - HTTP and ICMP only, no SSH"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - Description: "HTTP from internet"
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - Description: "ICMP ping - reachability validation"
+          IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PublicWebSG"
+
+  PrivateAppSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${EnvironmentName} Private App Tier - ICMP from VPC only, no SSH, no internet inbound"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - Description: "ICMP ping from within VPC - reachability validation"
+          IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          CidrIp: 10.0.0.0/16
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PrivateAppSG"
+
+  # ------------------------------------------------------------
+  # EC2 INSTANCES - PUBLIC WEB TIER
+  #
+  # Two instances, one per AZ. Apache is installed and started
+  # via User Data. A static HTML page shows the student name
+  # and lab title. The SSM Instance Profile is attached so
+  # Session Manager can connect without any SSH access.
+  #
+  # UserData technique: Fn::Base64 + !Sub injects ${StudentName}
+  # before the script is base64-encoded. The heredoc uses a
+  # quoted terminator (<<'HTMLEOF') so bash does NOT expand
+  # any dollar signs inside the HTML - CloudFormation has already
+  # done its substitution before the script runs on the instance.
+  # ------------------------------------------------------------
+  PublicWebServerAZ1:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAL2AmiId
+      SubnetId: !Ref PublicSubnetAZ1
+      SecurityGroupIds:
+        - !Ref PublicWebSG
+      IamInstanceProfile: !Ref SSMInstanceProfile
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # --- System update and Apache install ---
+          yum update -y
+          yum install -y httpd
+
+          # --- Start Apache and persist across reboots ---
+          systemctl start httpd
+          systemctl enable httpd
+
+          # --- Deploy web page ---
+          # CloudFormation !Sub has already resolved ${StudentName}
+          # before this script runs on the instance.
+          cat > /var/www/html/index.html <<'HTMLEOF'
+          <h1>STUDENT_NAME_PLACEHOLDER</h1>
+          HTMLEOF
+
+          # Inject student name (already resolved by CloudFormation !Sub above)
+          sed -i "s|STUDENT_NAME_PLACEHOLDER|${StudentName}|g" /var/www/html/index.html
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PublicWebServer-AZ1"
+        - Key: Tier
+          Value: Public-Web
+        - Key: AZ
+          Value: AZ1
+
+  PublicWebServerAZ2:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAL2AmiId
+      SubnetId: !Ref PublicSubnetAZ2
+      SecurityGroupIds:
+        - !Ref PublicWebSG
+      IamInstanceProfile: !Ref SSMInstanceProfile
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y httpd
+          systemctl start httpd
+          systemctl enable httpd
+
+          cat > /var/www/html/index.html <<'HTMLEOF'
+          <h1>STUDENT_NAME_PLACEHOLDER</h1>
+          HTMLEOF
+
+          sed -i "s|STUDENT_NAME_PLACEHOLDER|${StudentName}|g" /var/www/html/index.html
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PublicWebServer-AZ2"
+        - Key: Tier
+          Value: Public-Web
+        - Key: AZ
+          Value: AZ2
+
+  # ------------------------------------------------------------
+  # EC2 INSTANCES - PRIVATE APP TIER
+  #
+  # Two instances, one per AZ. No User Data needed - these exist
+  # to demonstrate private subnet isolation, NAT egress, and
+  # SSM Session Manager access to instances with no public IP.
+  #
+  # The SSM agent is pre-installed on Amazon Linux 2.
+  # The NAT Gateway provides the outbound path SSM needs to
+  # communicate with the SSM service endpoints.
+  # ------------------------------------------------------------
+  PrivateAppServerAZ1:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAL2AmiId
+      SubnetId: !Ref PrivateSubnetAZ1
+      SecurityGroupIds:
+        - !Ref PrivateAppSG
+      IamInstanceProfile: !Ref SSMInstanceProfile
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PrivateAppServer-AZ1"
+        - Key: Tier
+          Value: Private-App
+        - Key: AZ
+          Value: AZ1
+
+  PrivateAppServerAZ2:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAL2AmiId
+      SubnetId: !Ref PrivateSubnetAZ2
+      SecurityGroupIds:
+        - !Ref PrivateAppSG
+      IamInstanceProfile: !Ref SSMInstanceProfile
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-PrivateAppServer-AZ2"
+        - Key: Tier
+          Value: Private-App
+        - Key: AZ
+          Value: AZ2
+
+# ==============================================================
+# OUTPUTS
+# Values surfaced in the CloudFormation Console → Outputs tab
+# ==============================================================
+Outputs:
+  VPCId:
+    Description: "VPC ID"
+    Value: !Ref VPC
+    Export:
+      Name: !Sub "${EnvironmentName}-VPCId"
+
+  PublicWebServerAZ1IP:
+    Description: "Public web server AZ1 - open http://<IP> in your browser"
+    Value: !GetAtt PublicWebServerAZ1.PublicIp
+
+  PublicWebServerAZ2IP:
+    Description: "Public web server AZ2 - open http://<IP> in your browser"
+    Value: !GetAtt PublicWebServerAZ2.PublicIp
+
+  PublicWebServerAZ1Id:
+    Description: "Instance ID - use in Session Manager for AZ1 web server"
+    Value: !Ref PublicWebServerAZ1
+
+  PublicWebServerAZ2Id:
+    Description: "Instance ID - use in Session Manager for AZ2 web server"
+    Value: !Ref PublicWebServerAZ2
+
+  PrivateAppServerAZ1Id:
+    Description: "Instance ID - use in Session Manager for AZ1 app server"
+    Value: !Ref PrivateAppServerAZ1
+
+  PrivateAppServerAZ2Id:
+    Description: "Instance ID - use in Session Manager for AZ2 app server"
+    Value: !Ref PrivateAppServerAZ2
+
+  NATGatewayAZ1EIP:
+    Description: "Elastic IP assigned to NAT Gateway AZ1 - verify in traceroute"
+    Value: !Ref EIPAZ1
+
+  NATGatewayAZ2EIP:
+    Description: "Elastic IP assigned to NAT Gateway AZ2 - verify in traceroute"
+    Value: !Ref EIPAZ2
+
+  PrivateSubnetAZ1CIDR:
+    Description: "Private Subnet AZ1 CIDR - use as ping target from web servers"
+    Value: 10.0.3.0/24
+
+  PrivateSubnetAZ2CIDR:
+    Description: "Private Subnet AZ2 CIDR - use as ping target from web servers"
+    Value: 10.0.4.0/24
